@@ -91,7 +91,8 @@ A check is enabled only when its `*-check-period` (and required fields) are set;
 
 ## Output (MQTT)
 
-Publishes each event to **`<mqtt-topic-prefix>/<hostname>`**. Every message is a
+Publishes each event to **`<mqtt-topic-prefix>/<hostname>`**, retained (a subscriber has the latest at once - the
+latest event, of whichever kind). Every message is a
 JSON object with `timestamp`, `hostname`, `event`, `success`, `message`, plus
 event-specific fields. `connectivity` carries `url`, and `http_code`,
 `latency_ms` and `bytes` on a response, or `error` without one.
