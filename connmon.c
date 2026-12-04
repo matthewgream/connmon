@@ -50,6 +50,20 @@
 
 #define IP_ADDRESS_URL                    "https://api.ipify.org"
 
+#define PERFORMANCE_URL_DEFAULT           "https://speed.cloudflare.com"
+#define PERFORMANCE_DURATION_DEFAULT      10 // s, each way
+#define PERFORMANCE_DURATION_MIN          4
+#define PERFORMANCE_DURATION_MAX          60
+#define PERFORMANCE_STREAMS_DEFAULT       6
+#define MAX_PERFORMANCE_STREAMS           16
+#define MAX_PERFORMANCE_TIMES             24
+#define PERFORMANCE_WARMUP                2.0      // s at the start of each way not counted: the connections are still speeding up
+#define PERFORMANCE_REQUEST_BYTES         50000000 // each request, each way (Cloudflare refuses a download of 100 MB or more)
+#define PERFORMANCE_IDLE_SAMPLES          10
+#define PERFORMANCE_PROBE_INTERVAL        0.25 // s between latency probes under load
+#define PERFORMANCE_PROBES_MAX            256
+#define PERFORMANCE_WINDOW                300 // s after a time of day in which it still starts (a check running late, or a start just after)
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -89,6 +103,11 @@ const struct option config_options[] = {
     { "connectivity-check-period", required_argument, 0, 0 },
     { "connectivity-verbose", required_argument, 0, 0 },
     { "connectivity-url", required_argument, 0, 0 },
+    { "performance-check-times", required_argument, 0, 0 },
+    { "performance-verbose", required_argument, 0, 0 },
+    { "performance-url", required_argument, 0, 0 },
+    { "performance-duration", required_argument, 0, 0 },
+    { "performance-streams", required_argument, 0, 0 },
     { "heartbeat-period", required_argument, 0, 0 },
     { "heartbeat-verbose", required_argument, 0, 0 },
     { "mqtt-server", required_argument, 0, 0 },
@@ -129,6 +148,16 @@ typedef struct {
 } connectivity_config_t;
 
 typedef struct {
+    const char *url;
+    int times[MAX_PERFORMANCE_TIMES]; // minutes past local midnight
+    int count;
+    int duration;
+    int streams;
+    bool enabled;
+    bool verbose;
+} performance_config_t;
+
+typedef struct {
     bool enabled;
     bool verbose;
 } heartbeat_config_t;
@@ -143,12 +172,15 @@ typedef struct {
 cloudflare_config_t cloudflare_config;
 upnp_config_t upnp_config;
 connectivity_config_t connectivity_config;
+performance_config_t performance_config;
 heartbeat_config_t heartbeat_config;
 timing_config_t timing_config;
 MqttConfig mqtt_config;
 const char *mqtt_topic_prefix;
 bool mqtt_enabled;
 char hostname[256];
+
+volatile bool running = true;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -456,6 +488,392 @@ static bool check_connectivity(char *status_message, size_t status_size, json_ob
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+// bandwidth, against Cloudflare's speed test (<url>/__down?bytes=N, <url>/__up): latency at rest, then several connections at once
+// for a set time each way (the first seconds not counted, while they speed up), probing latency all the while to see what the load
+// does to it. Each answer says how long the server spent on it (Server-Timing), which is taken off its time to the first byte, so
+// a latency is the network's part
+
+typedef struct {
+    double server_ms; // the server's own time on this answer
+    char colo[16];    // the Cloudflare site that answered
+} performance_headers_t;
+
+typedef struct {
+    CURL *curl;
+    bool added;           // in the multi now
+    curl_off_t remaining; // upload: still to give, of this request
+    curl_off_t *bytes;    // the count for this way
+} performance_stream_t;
+
+typedef struct {
+    double mbps;       // over the counted time, < 0 if none
+    double latency_ms; // median under the load, < 0 if no probe came back
+    curl_off_t bytes;  // all moved, the uncounted start included
+    char error[128];   // the first failure, "" if none
+} performance_direction_t;
+
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static int performance_compare(const void *a, const void *b) {
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double performance_median(double *samples, const int count) {
+    qsort(samples, (size_t)count, sizeof(double), performance_compare);
+    return (count % 2) ? samples[count / 2] : (samples[count / 2 - 1] + samples[count / 2]) / 2.0;
+}
+
+static void performance_error(char *error, const size_t error_size, const CURLcode res, const long code) {
+    if (res != CURLE_OK)
+        snprintf(error, error_size, "%s", curl_easy_strerror(res));
+    else
+        snprintf(error, error_size, "HTTP %ld", code);
+}
+
+static size_t performance_discard(char *data __attribute__((unused)), size_t size, size_t nmemb, void *userp __attribute__((unused))) {
+    return size * nmemb;
+}
+
+static size_t performance_receive(char *data __attribute__((unused)), size_t size, size_t nmemb, void *userp) {
+    performance_stream_t *stream = (performance_stream_t *)userp;
+    *stream->bytes += (curl_off_t)(size * nmemb);
+    return size * nmemb;
+}
+
+static size_t performance_send(char *buffer, size_t size, size_t nitems, void *userp) {
+    performance_stream_t *stream = (performance_stream_t *)userp;
+    size_t length = size * nitems;
+    if ((curl_off_t)length > stream->remaining)
+        length = (size_t)stream->remaining;
+    memset(buffer, '0', length);
+    stream->remaining -= (curl_off_t)length;
+    *stream->bytes += (curl_off_t)length;
+    return length;
+}
+
+// the server's time (the dur= of each Server-Timing entry), and the site (colo:)
+static size_t performance_header(char *data, size_t size, size_t nitems, void *userp) {
+    performance_headers_t *headers = (performance_headers_t *)userp;
+    const size_t length = size * nitems;
+    char line[512];
+    const size_t n = (length < sizeof(line) - 1) ? length : sizeof(line) - 1;
+    memcpy(line, data, n);
+    line[n] = '\0';
+    if (strncasecmp(line, "server-timing:", 14) == 0) {
+        for (const char *dur = strstr(line, "dur="); dur != NULL; dur = strstr(dur + 4, "dur="))
+            headers->server_ms += strtod(dur + 4, NULL);
+    } else if (strncasecmp(line, "colo:", 5) == 0)
+        sscanf(line + 5, " %15[A-Za-z0-9]", headers->colo);
+    return length;
+}
+
+static CURL *performance_easy(const char *url) {
+    CURL *curl = curl_easy_init();
+    if (curl == NULL)
+        return NULL;
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1); // a connection each: under HTTP/2 they would share one
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "connmon");
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, performance_discard);
+    return curl;
+}
+
+// a request for nothing, timed from sending it to the first byte back, less the server's time
+static CURL *performance_probe(const char *url, performance_headers_t *headers) {
+    CURL *curl = performance_easy(url);
+    if (curl == NULL)
+        return NULL;
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, performance_header);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, headers);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+    return curl;
+}
+
+static double performance_probe_ms(CURL *curl, const performance_headers_t *headers) {
+    curl_off_t sent = 0, answered = 0;
+    curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME_T, &sent);
+    curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME_T, &answered);
+    const double ms = (double)(answered - sent) / 1000.0;
+    return (ms > headers->server_ms) ? ms - headers->server_ms : ms;
+}
+
+// one after another on one connection, at rest; the count that came back
+static int performance_idle(const char *url, double *samples, const int max, performance_headers_t *headers, char *error, const size_t error_size) {
+    CURL *curl = performance_probe(url, headers);
+    if (curl == NULL) {
+        snprintf(error, error_size, "failed to initialize");
+        return 0;
+    }
+    int count = 0;
+    for (int i = 0; i < max && running; i++) {
+        headers->server_ms = 0;
+        const CURLcode res = curl_easy_perform(curl);
+        long code = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+        if (res != CURLE_OK || code != 200) {
+            performance_error(error, error_size, res, code);
+            break;
+        }
+        samples[count++] = performance_probe_ms(curl, headers);
+    }
+    curl_easy_cleanup(curl);
+    return count;
+}
+
+// the streams, each a request after another until the time is up; a stream that fails stops, and the first failure is kept
+static void performance_direction(const bool upload, performance_direction_t *result) {
+
+    result->mbps = -1.0;
+    result->latency_ms = -1.0;
+    result->bytes = 0;
+    result->error[0] = '\0';
+
+    char url[512], url_probe[512];
+    if (upload)
+        snprintf(url, sizeof(url), "%s/__up", performance_config.url);
+    else
+        snprintf(url, sizeof(url), "%s/__down?bytes=%d", performance_config.url, PERFORMANCE_REQUEST_BYTES);
+    snprintf(url_probe, sizeof(url_probe), "%s/__down?bytes=0", performance_config.url);
+
+    CURLM *multi = curl_multi_init();
+    if (multi == NULL) {
+        snprintf(result->error, sizeof(result->error), "failed to initialize");
+        return;
+    }
+    struct curl_slist *no_expect = curl_slist_append(NULL, "Expect:"); // send the body at once, not after a 100 Continue
+
+    performance_stream_t streams[MAX_PERFORMANCE_STREAMS] = { 0 };
+    int live = 0;
+    for (int i = 0; i < performance_config.streams; i++) {
+        performance_stream_t *stream = &streams[i];
+        stream->bytes = &result->bytes;
+        stream->remaining = PERFORMANCE_REQUEST_BYTES;
+        if ((stream->curl = performance_easy(url)) == NULL)
+            continue;
+        if (upload) {
+            curl_easy_setopt(stream->curl, CURLOPT_POST, 1L);
+            curl_easy_setopt(stream->curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)PERFORMANCE_REQUEST_BYTES);
+            curl_easy_setopt(stream->curl, CURLOPT_READFUNCTION, performance_send);
+            curl_easy_setopt(stream->curl, CURLOPT_READDATA, stream);
+            curl_easy_setopt(stream->curl, CURLOPT_HTTPHEADER, no_expect);
+            curl_easy_setopt(stream->curl, CURLOPT_UPLOAD_BUFFERSIZE, 524288L);
+        } else {
+            curl_easy_setopt(stream->curl, CURLOPT_WRITEFUNCTION, performance_receive);
+            curl_easy_setopt(stream->curl, CURLOPT_WRITEDATA, stream);
+            curl_easy_setopt(stream->curl, CURLOPT_BUFFERSIZE, 262144L);
+        }
+        if ((stream->added = (curl_multi_add_handle(multi, stream->curl) == CURLM_OK)))
+            live++;
+    }
+
+    performance_headers_t probe_headers = { 0 };
+    CURL *probe = performance_probe(url_probe, &probe_headers);
+    bool probe_added = false;
+    double samples[PERFORMANCE_PROBES_MAX];
+    int sampled = 0;
+
+    const double begin = monotonic_seconds(), warm = begin + PERFORMANCE_WARMUP, finish = begin + performance_config.duration;
+    double now = begin, warm_at = -1.0, probe_next = warm;
+    curl_off_t warm_bytes = 0;
+
+    for (;;) {
+        int active;
+        curl_multi_perform(multi, &active);
+        CURLMsg *msg;
+        int queued;
+        while ((msg = curl_multi_info_read(multi, &queued)) != NULL) {
+            if (msg->msg != CURLMSG_DONE)
+                continue;
+            CURL *easy = msg->easy_handle;
+            const CURLcode res = msg->data.result;
+            long code = 0;
+            curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
+            curl_multi_remove_handle(multi, easy);
+            if (easy == probe) {
+                probe_added = false;
+                if (res == CURLE_OK && code == 200 && sampled < PERFORMANCE_PROBES_MAX)
+                    samples[sampled++] = performance_probe_ms(probe, &probe_headers);
+                continue;
+            }
+            for (int i = 0; i < performance_config.streams; i++)
+                if (streams[i].curl == easy) {
+                    streams[i].added = false;
+                    if (res == CURLE_OK && code == 200) {
+                        streams[i].remaining = PERFORMANCE_REQUEST_BYTES;
+                        streams[i].added = (curl_multi_add_handle(multi, easy) == CURLM_OK);
+                    } else if (result->error[0] == '\0')
+                        performance_error(result->error, sizeof(result->error), res, code);
+                    if (!streams[i].added)
+                        live--;
+                    break;
+                }
+        }
+        now = monotonic_seconds();
+        if (warm_at < 0 && now >= warm) {
+            warm_at = now;
+            warm_bytes = result->bytes;
+        }
+        if (!running || live == 0 || now >= finish)
+            break;
+        if (probe != NULL && !probe_added && now >= probe_next) {
+            probe_headers.server_ms = 0;
+            probe_added = (curl_multi_add_handle(multi, probe) == CURLM_OK);
+            probe_next = now + PERFORMANCE_PROBE_INTERVAL;
+        }
+        curl_multi_poll(multi, NULL, 0, 100, NULL);
+    }
+
+    if (warm_at >= 0 && now > warm_at)
+        result->mbps = (double)(result->bytes - warm_bytes) * 8.0 / (now - warm_at) / 1e6;
+    else if (result->error[0] == '\0')
+        snprintf(result->error, sizeof(result->error), "nothing counted");
+    if (sampled > 0)
+        result->latency_ms = performance_median(samples, sampled);
+
+    for (int i = 0; i < performance_config.streams; i++)
+        if (streams[i].curl != NULL) {
+            if (streams[i].added)
+                curl_multi_remove_handle(multi, streams[i].curl);
+            curl_easy_cleanup(streams[i].curl);
+        }
+    if (probe != NULL) {
+        if (probe_added)
+            curl_multi_remove_handle(multi, probe);
+        curl_easy_cleanup(probe);
+    }
+    curl_multi_cleanup(multi);
+    curl_slist_free_all(no_expect);
+}
+
+static void performance_add_double(json_object *fields, const char *key, const double value) {
+    char text[32];
+    snprintf(text, sizeof(text), "%.1f", value);
+    json_object_object_add(fields, key, json_object_new_double_s(value, text));
+}
+
+static void performance_describe(char *text, const size_t text_size, const char *name, const performance_direction_t *direction) {
+    char latency[48] = "";
+    if (direction->latency_ms >= 0)
+        snprintf(latency, sizeof(latency), " (latency %.1f ms)", direction->latency_ms);
+    if (direction->mbps < 0)
+        snprintf(text, text_size, "%s failed (%s)", name, direction->error);
+    else if (direction->error[0] != '\0')
+        snprintf(text, text_size, "%s %.1f Mbit/s%s, but failed (%s)", name, direction->mbps, latency, direction->error);
+    else
+        snprintf(text, text_size, "%s %.1f Mbit/s%s", name, direction->mbps, latency);
+}
+
+// url, colo, latency_ms and jitter_ms at rest; download_mbps, latency_down_ms and bytes_down, and the same for up; error on a failure
+static bool check_performance(char *status_message, size_t status_size, json_object *fields) {
+
+    json_object_object_add(fields, "url", json_object_new_string(performance_config.url));
+
+    char url_probe[512];
+    snprintf(url_probe, sizeof(url_probe), "%s/__down?bytes=0", performance_config.url);
+    performance_headers_t headers = { 0 };
+    double idle[PERFORMANCE_IDLE_SAMPLES];
+    char error[128] = "";
+    const int idled = performance_idle(url_probe, idle, PERFORMANCE_IDLE_SAMPLES, &headers, error, sizeof(error));
+    if (idled == 0) {
+        snprintf(status_message, status_size, "speed test to '%s' failed (%s)", performance_config.url, error);
+        json_object_object_add(fields, "error", json_object_new_string(error));
+        return false;
+    }
+    double jitter = 0.0;
+    for (int i = 1; i < idled; i++)
+        jitter += (idle[i] > idle[i - 1]) ? idle[i] - idle[i - 1] : idle[i - 1] - idle[i];
+    if (idled > 1)
+        jitter /= (idled - 1);
+    const double latency = performance_median(idle, idled);
+
+    performance_direction_t down, up;
+    performance_direction(false, &down);
+    performance_direction(true, &up);
+
+    if (headers.colo[0] != '\0')
+        json_object_object_add(fields, "colo", json_object_new_string(headers.colo));
+    performance_add_double(fields, "latency_ms", latency);
+    performance_add_double(fields, "jitter_ms", jitter);
+    if (down.mbps >= 0)
+        performance_add_double(fields, "download_mbps", down.mbps);
+    if (down.latency_ms >= 0)
+        performance_add_double(fields, "latency_down_ms", down.latency_ms);
+    json_object_object_add(fields, "bytes_down", json_object_new_int64(down.bytes));
+    if (up.mbps >= 0)
+        performance_add_double(fields, "upload_mbps", up.mbps);
+    if (up.latency_ms >= 0)
+        performance_add_double(fields, "latency_up_ms", up.latency_ms);
+    json_object_object_add(fields, "bytes_up", json_object_new_int64(up.bytes));
+
+    const bool success = down.error[0] == '\0' && up.error[0] == '\0';
+    if (!success) {
+        char errors[sizeof(down.error) + sizeof(up.error) + 32];
+        snprintf(errors, sizeof(errors), "%s%s%s%s%s", down.error[0] ? "download: " : "", down.error, down.error[0] && up.error[0] ? ", " : "", up.error[0] ? "upload: " : "", up.error);
+        json_object_object_add(fields, "error", json_object_new_string(errors));
+    }
+
+    char down_text[160], up_text[160];
+    performance_describe(down_text, sizeof(down_text), "download", &down);
+    performance_describe(up_text, sizeof(up_text), "upload", &up);
+    snprintf(status_message, status_size, "%s, %s, latency %.1f ms (jitter %.1f ms) at rest, via %s, %.0f MB", down_text, up_text, latency, jitter, headers.colo[0] ? headers.colo : "?", (double)(down.bytes + up.bytes) / 1e6);
+
+    return success;
+}
+
+// a time of day is due from that minute until PERFORMANCE_WINDOW after it, once for the day it fell on - the local day, so a time in
+// the hour that repeats when summer time ends runs once (and one in the hour skipped when it starts, not that day)
+static long performance_last_day[MAX_PERFORMANCE_TIMES];
+
+static bool performance_due(const time_t now) {
+    struct tm tm;
+    if (localtime_r(&now, &tm) == NULL || tm.tm_year + 1900 < 2024) // the clock is not set yet (no RTC, before NTP)
+        return false;
+    const long today = (long)((now + tm.tm_gmtoff) / 86400);
+    const int minute = tm.tm_hour * 60 + tm.tm_min;
+    bool due = false;
+    for (int i = 0; i < performance_config.count; i++) {
+        const int at = performance_config.times[i];
+        const int after = ((minute - at + 1440) % 1440) * 60 + tm.tm_sec; // s since it last came round
+        const long day = (minute >= at) ? today : today - 1;
+        if (after < PERFORMANCE_WINDOW && performance_last_day[i] != day) {
+            performance_last_day[i] = day;
+            due = true;
+        }
+    }
+    return due;
+}
+
+// "05:00,17:30" as minutes past midnight; what is not a time of day is said and left out
+static int performance_parse_times(const char *list, int *times, const int max) {
+    char copy[CONFIG_MAX_STRING + 1];
+    snprintf(copy, sizeof(copy), "%s", list);
+    int count = 0;
+    char *save = NULL;
+    for (char *item = strtok_r(copy, ",", &save); item != NULL; item = strtok_r(NULL, ",", &save)) {
+        while (isspace((unsigned char)*item))
+            item++;
+        int hour, minute;
+        char extra;
+        if (sscanf(item, "%d:%d %c", &hour, &minute, &extra) != 2 || hour < 0 || hour > 23 || minute < 0 || minute > 59)
+            fprintf(stderr, "performance: '%s' is not a time of day (HH:MM), ignored\n", item);
+        else if (count == max)
+            fprintf(stderr, "performance: more than %d times, '%s' ignored\n", max, item);
+        else
+            times[count++] = hour * 60 + minute;
+    }
+    return count;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
 static bool do_heartbeat(char *status_message, size_t status_size) {
     static unsigned long counter = 0;
     snprintf(status_message, status_size, "daemon active (%lu)", ++counter);
@@ -509,8 +927,6 @@ static void publish_status(const char *event_type, bool success, const char *mes
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-volatile bool running = true;
-
 void signal_handler(int sig __attribute__((unused))) {
     if (running)
         running = false;
@@ -533,6 +949,17 @@ void process_loop(void) {
         if (running && connectivity_config.enabled && intervalable(timing_config.connectivity_check_period, &last_connectivity, true)) {
             json_object *fields = json_object_new_object();
             publish_status("connectivity", check_connectivity(status_message, sizeof(status_message), fields), status_message, connectivity_config.verbose, fields);
+        }
+
+        if (running && performance_config.enabled && performance_due(time(NULL))) {
+            json_object *fields = json_object_new_object();
+            const bool success = check_performance(status_message, sizeof(status_message), fields);
+            if (running)
+                publish_status("performance", success, status_message, performance_config.verbose, fields);
+            else { // cut short by a stop: not a result, so not published over the last one
+                printf("performance: stopped before it finished\n");
+                json_object_put(fields);
+            }
         }
 
         if (running && intervalable(timing_config.heartbeat_period, &last_heartbeat, false))
@@ -617,6 +1044,27 @@ bool config_load_settings(const int argc, const char *argv[]) {
     if (connectivity_config.enabled)
         printf("connectivity: '%s' (%d, %s)\n", connectivity_config.url, timing_config.connectivity_check_period, connectivity_config.verbose ? "verbose" : "quiet");
 
+    performance_config.count = performance_parse_times(config_get_string("performance-check-times", ""), performance_config.times, MAX_PERFORMANCE_TIMES);
+    performance_config.url = config_get_string("performance-url", PERFORMANCE_URL_DEFAULT);
+    performance_config.duration = config_get_integer("performance-duration", PERFORMANCE_DURATION_DEFAULT);
+    if (performance_config.duration < PERFORMANCE_DURATION_MIN)
+        performance_config.duration = PERFORMANCE_DURATION_MIN;
+    if (performance_config.duration > PERFORMANCE_DURATION_MAX)
+        performance_config.duration = PERFORMANCE_DURATION_MAX;
+    performance_config.streams = config_get_integer("performance-streams", PERFORMANCE_STREAMS_DEFAULT);
+    if (performance_config.streams < 1)
+        performance_config.streams = 1;
+    if (performance_config.streams > MAX_PERFORMANCE_STREAMS)
+        performance_config.streams = MAX_PERFORMANCE_STREAMS;
+    performance_config.enabled = performance_config.count > 0 && (strlen(performance_config.url) > 0);
+    performance_config.verbose = config_get_bool("performance-verbose", true);
+    if (performance_config.enabled) {
+        printf("performance: '%s' at ", performance_config.url);
+        for (int i = 0; i < performance_config.count; i++)
+            printf("%s%02d:%02d", i ? "," : "", performance_config.times[i] / 60, performance_config.times[i] % 60);
+        printf(" (%ds each way, %d streams, %s)\n", performance_config.duration, performance_config.streams, performance_config.verbose ? "verbose" : "quiet");
+    }
+
     heartbeat_config.enabled = (timing_config.heartbeat_period > 0);
     heartbeat_config.verbose = config_get_bool("heartbeat-verbose", false);
     if (heartbeat_config.enabled)
@@ -648,8 +1096,8 @@ int main(int argc, const char **argv) {
         fprintf(stderr, "failed to load configuration\n");
         return EXIT_FAILURE;
     }
-    if (!cloudflare_config.enabled && !upnp_config.enabled) {
-        fprintf(stderr, "both Cloudflare and UPnP are disabled, nothing to do\n");
+    if (!cloudflare_config.enabled && !upnp_config.enabled && !connectivity_config.enabled && !performance_config.enabled) {
+        fprintf(stderr, "Cloudflare, UPnP, connectivity and performance are all disabled, nothing to do\n");
         return EXIT_FAILURE;
     }
 
