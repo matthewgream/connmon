@@ -494,6 +494,11 @@ static void publish_status(const char *event_type, bool success, const char *mes
 
         const char *json_str = json_object_to_json_string(json);
         mqtt_send(topic, json_str, (int)strlen(json_str));
+        // and under its own event, retained too: <prefix>/<host>/<event> always holds the latest of each kind (on the host's
+        // own topic, the latest of any - mostly a heartbeat - so a subscriber arriving late would wait for the next probe)
+        char topic_event[sizeof(topic) + 64];
+        snprintf(topic_event, sizeof(topic_event), "%s/%s", topic, event_type);
+        mqtt_send(topic_event, json_str, (int)strlen(json_str));
 
         json_object_put(json);
     }
